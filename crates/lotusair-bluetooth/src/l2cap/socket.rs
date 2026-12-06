@@ -1,10 +1,10 @@
-use lotusair_core::aap::{AAPCommands, AAPPacket, AAP_L2CAP_PSM};
-use lotusair_driver::{find_connected_airpods, LotusAirDriverBridge};
-use tracing::{debug, info, warn};
+use lotusair_core::aap::{AAP_L2CAP_PSM, AAPCommands, AAPPacket};
+use lotusair_driver::{LotusAirDriverBridge, find_connected_airpods};
+use tracing::{info, warn};
 
 pub enum L2capBackend {
     Driver(LotusAirDriverBridge),
-    Mock,
+    Unavailable,
 }
 
 pub struct L2capSocket {
@@ -19,8 +19,8 @@ impl L2capSocket {
             info!("Sử dụng LotusAir Driver Bridge cho L2CAP PSM 0x1001");
             L2capBackend::Driver(driver_bridge)
         } else {
-            warn!("Driver Bridge không khả dụng, sử dụng chế độ Mock");
-            L2capBackend::Mock
+            warn!("Driver điều khiển chưa khả dụng; không giả lập lệnh phần cứng.");
+            L2capBackend::Unavailable
         };
 
         Self {
@@ -32,19 +32,21 @@ impl L2capSocket {
     /// Kết nối tới địa chỉ MAC Bluetooth của AirPods
     pub fn connect(&mut self, mac_address: u64) -> Result<(), String> {
         info!("Bắt đầu kết nối L2CAP tới AirPods: 0x{:012X}", mac_address);
+        if matches!(self.backend, L2capBackend::Unavailable) {
+            let mut bridge = LotusAirDriverBridge::new();
+            bridge.open().map_err(|e| e.to_string())?;
+            self.backend = L2capBackend::Driver(bridge);
+        }
         match &mut self.backend {
             L2capBackend::Driver(bridge) => {
+                bridge.open().map_err(|e| e.to_string())?;
                 bridge
                     .connect_l2cap(mac_address, AAP_L2CAP_PSM)
                     .map_err(|e| format!("Driver connect error: {:?}", e))?;
                 self.is_connected = true;
                 Ok(())
             }
-            L2capBackend::Mock => {
-                debug!("Giả lập kết nối L2CAP PSM 0x1001");
-                self.is_connected = true;
-                Ok(())
-            }
+            L2capBackend::Unavailable => Err("Driver điều khiển AirPods chưa khả dụng".into()),
         }
     }
 
@@ -71,14 +73,16 @@ impl L2capSocket {
                 Ok(()) => return Ok(()),
                 Err(e) => format!("{:?}", e),
             },
-            L2capBackend::Mock => {
-                debug!("Mock send AAP packet: Opcode=0x{:04X}", packet.opcode);
-                return Ok(());
+            L2capBackend::Unavailable => {
+                return Err("Chưa có kênh điều khiển AirPods thực".into());
             }
         };
 
         // Tự động mở lại kênh L2CAP + Handshake và thử gửi lại 1 lần
-        warn!("Gửi AAP lỗi ({}), đang tự động kết nối lại L2CAP...", first_err);
+        warn!(
+            "Gửi AAP lỗi ({}), đang tự động kết nối lại L2CAP...",
+            first_err
+        );
         self.is_connected = false;
         if let Some(dev) = find_connected_airpods().filter(|d| d.connected) {
             if let L2capBackend::Driver(bridge) = &mut self.backend {
@@ -107,7 +111,7 @@ impl L2capSocket {
                 let packet = AAPPacket::from_bytes(&bytes).map_err(|e| format!("{:?}", e))?;
                 Ok(Some(packet))
             }
-            L2capBackend::Mock => Ok(None),
+            L2capBackend::Unavailable => Ok(None),
         }
     }
 

@@ -1,13 +1,13 @@
+use crate::ble::AirPodsBleScanner;
+use crate::l2cap::L2capSocket;
 use lotusair_core::aap::{AAPCommands, AAPParser, AAPStateMachine};
 use lotusair_core::models::{AirPodsDeviceState, CycleModesConfig, NoiseControlMode, StemAction};
 use lotusair_driver::find_connected_airpods;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{Mutex, broadcast};
 use tracing::{info, warn};
-use crate::ble::AirPodsBleScanner;
-use crate::l2cap::L2capSocket;
 
 fn format_bt_mac(addr: u64) -> String {
     format!(
@@ -27,6 +27,7 @@ pub struct BluetoothManager {
     pub state_updates_tx: broadcast::Sender<AirPodsDeviceState>,
     popup_trigger_tx: broadcast::Sender<String>,
     takeover_paused: Arc<AtomicBool>,
+    noise_confirmation: Arc<Mutex<Option<(NoiseControlMode, Instant)>>>,
 }
 
 impl BluetoothManager {
@@ -34,24 +35,13 @@ impl BluetoothManager {
         let (tx, rx) = broadcast::channel(32);
         let (popup_tx, _) = broadcast::channel(16);
         let mut initial_sm = AAPStateMachine::new();
-        let mut initial_socket = L2capSocket::new();
+        let initial_socket = L2capSocket::new();
 
         if let Some(dev) = find_connected_airpods() {
             initial_sm.state.name = dev.name;
             initial_sm.state.address = format_bt_mac(dev.bt_address);
             initial_sm.state.features.find_my_enabled =
                 dev.raw_name.to_lowercase().contains("find my");
-            if dev.connected {
-                if initial_socket.connect(dev.bt_address).is_ok() {
-                    let _ = initial_socket.send(&AAPCommands::handshake_init());
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = initial_socket.send(&AAPCommands::set_specific_features());
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                    let _ = initial_socket.send(&AAPCommands::subscribe_notifications());
-                    initial_sm.is_handshake_done = true;
-                    initial_sm.state.connected = true;
-                }
-            }
         }
 
         let sm = Arc::new(Mutex::new(initial_sm));
@@ -64,6 +54,7 @@ impl BluetoothManager {
                 state_updates_tx: tx,
                 popup_trigger_tx: popup_tx,
                 takeover_paused: Arc::new(AtomicBool::new(false)),
+                noise_confirmation: Arc::new(Mutex::new(None)),
             },
             rx,
         )
@@ -85,6 +76,9 @@ impl BluetoothManager {
         if sock.is_connected {
             sock.disconnect();
         }
+        let mut sm = self.state_machine.lock().await;
+        sm.state.connected = false;
+        sm.is_handshake_done = false;
     }
 
     /// Khởi động background tasks (BLE scanning + AAP L2CAP packet loop + Keep-Alive)
@@ -105,7 +99,12 @@ impl BluetoothManager {
             let mut last_beacon_at: Option<Instant> = None;
             let mut last_popup_at: Option<Instant> = None;
 
-            while let Ok(beacon_info) = ble_rx.recv().await {
+            loop {
+                let beacon_info = match ble_rx.recv().await {
+                    Ok(info) => info,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
                 let now = Instant::now();
                 let woke_from_idle = last_beacon_at
                     .map(|t| now.duration_since(t) >= Duration::from_secs(10))
@@ -126,8 +125,7 @@ impl BluetoothManager {
                         || prev_lid_counter
                             .map(|c| c != beacon_info.lid_counter)
                             .unwrap_or(false));
-                let bud_taken_out =
-                    prev_both_in_case == Some(true) && !both_in_case && any_bud_out;
+                let bud_taken_out = prev_both_in_case == Some(true) && !both_in_case && any_bud_out;
                 let bud_put_in_ear = prev_any_in_ear == Some(false) && any_in_ear;
 
                 prev_lid_open = Some(beacon_info.lid_open);
@@ -204,6 +202,7 @@ impl BluetoothManager {
         let socket_clone = self.socket.clone();
         let tx_clone2 = self.state_updates_tx.clone();
         let paused_clone = self.takeover_paused.clone();
+        let noise_confirmation = self.noise_confirmation.clone();
 
         tokio::spawn(async move {
             {
@@ -265,21 +264,32 @@ impl BluetoothManager {
                             let connected_ok = {
                                 let mut sock = socket_clone.lock().await;
                                 if sock.connect(dev.bt_address).is_ok() {
-                                    let _ = sock.send(&AAPCommands::handshake_init());
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(120)).await;
-                                    let _ = sock.send(&AAPCommands::set_specific_features());
-                                    tokio::time::sleep(tokio::time::Duration::from_millis(60)).await;
-                                    let _ = sock.send(&AAPCommands::subscribe_notifications());
-                                    true
+                                    let handshake = sock.send(&AAPCommands::handshake_init());
+                                    tokio::time::sleep(tokio::time::Duration::from_millis(120))
+                                        .await;
+                                    let features = sock.send(&AAPCommands::set_specific_features());
+                                    tokio::time::sleep(tokio::time::Duration::from_millis(60))
+                                        .await;
+                                    let subscription =
+                                        sock.send(&AAPCommands::subscribe_notifications());
+                                    let ok = handshake.is_ok()
+                                        && features.is_ok()
+                                        && subscription.is_ok();
+                                    if !ok {
+                                        sock.disconnect();
+                                    }
+                                    ok
                                 } else {
-                                    warn!("Mở kênh L2CAP thất bại, tạm nghỉ 6 giây trước khi thử lại để không gây giật Bluetooth.");
+                                    warn!(
+                                        "Mở kênh L2CAP thất bại, tạm nghỉ 6 giây trước khi thử lại để không gây giật Bluetooth."
+                                    );
                                     false
                                 }
                             };
                             if connected_ok {
                                 let mut sm = sm_clone2.lock().await;
-                                sm.is_handshake_done = true;
-                                sm.state.connected = true;
+                                sm.is_handshake_done = false;
+                                sm.state.connected = false;
                                 if sm.state.name.is_empty() || sm.state.name == "AirPods" {
                                     sm.state.name = dev.name;
                                 }
@@ -316,20 +326,28 @@ impl BluetoothManager {
                 // Đọc gói tin AAP trong hàng đợi khi đang kết nối
                 if is_sock_connected {
                     loop {
-                        let packet_opt = {
-                            let sock = socket_clone.lock().await;
-                            if !sock.is_connected {
-                                None
-                            } else {
-                                sock.receive().unwrap_or(None)
+                        let (packet_opt,failed) = {
+                            let mut sock=socket_clone.lock().await;
+                            if !sock.is_connected {(None,false)} else {
+                                match sock.receive() {
+                                    Ok(packet)=>(packet,false),
+                                    Err(error)=>{warn!(%error,"AAP receive failed; reconnecting");sock.disconnect();(None,true)}
+                                }
                             }
                         };
+                        if failed {
+                            let mut sm=sm_clone2.lock().await;sm.is_handshake_done=false;sm.state.connected=false;
+                            let _=tx_clone2.send(sm.state.clone());
+                        }
 
                         let Some(packet) = packet_opt else {
                             break;
                         };
 
                         if let Ok(event) = AAPParser::parse(&packet) {
+                            if let lotusair_core::aap::AAPEvent::NoiseModeChanged(mode) = &event {
+                                *noise_confirmation.lock().await = Some((*mode, Instant::now()));
+                            }
                             let mut sm = sm_clone2.lock().await;
                             sm.handle_event(event);
                             let _ = tx_clone2.send(sm.state.clone());
@@ -342,7 +360,11 @@ impl BluetoothManager {
 
     /// Đổi chế độ Noise Control (ANC / Transparency / Adaptive / Off)
     pub async fn set_noise_mode(&self, mode: NoiseControlMode) -> Result<(), String> {
-        info!("BluetoothManager: Gửi lệnh đổi Noise Control sang {:?}", mode);
+        info!(
+            "BluetoothManager: Gửi lệnh đổi Noise Control sang {:?}",
+            mode
+        );
+        let started = Instant::now();
         let cmd = AAPCommands::set_noise_mode(mode);
         {
             let mut sock = self.socket.lock().await;
@@ -352,16 +374,31 @@ impl BluetoothManager {
             sock.send(&cmd)?;
         }
 
-        let mut sm = self.state_machine.lock().await;
-        sm.state.noise_mode = mode;
-        sm.state.connected = true;
-        let _ = self.state_updates_tx.send(sm.state.clone());
-        Ok(())
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            if self
+                .noise_confirmation
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|(confirmed, at)| *confirmed == mode && *at >= started)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(
+            "Đã gửi lệnh nhưng tai nghe chưa xác nhận chế độ nghe. Kiểm tra kết nối và driver."
+                .into(),
+        )
     }
 
     /// Đổi cấu hình Nhận biết cuộc hội thoại (Conversational Awareness)
     pub async fn toggle_conversational_awareness(&self, enabled: bool) -> Result<(), String> {
-        info!("BluetoothManager: Đổi Conversational Awareness sang {}", enabled);
+        info!(
+            "BluetoothManager: Đổi Conversational Awareness sang {}",
+            enabled
+        );
         let cmd = AAPCommands::set_conversational_awareness(enabled);
         {
             let mut sock = self.socket.lock().await;
@@ -453,11 +490,6 @@ impl BluetoothManager {
     /// Bật/Tắt Ưu tiên cướp tai nghe từ iPhone/iPad (Auto Takeover)
     pub async fn set_auto_takeover(&self, enabled: bool) -> Result<(), String> {
         info!("BluetoothManager: Đặt Auto Takeover = {}", enabled);
-        if enabled {
-            let cmd = AAPCommands::force_audio_takeover();
-            let mut sock = self.socket.lock().await;
-            sock.send(&cmd)?;
-        }
         let mut sm = self.state_machine.lock().await;
         sm.state.features.auto_takeover = enabled;
         let _ = self.state_updates_tx.send(sm.state.clone());
@@ -497,9 +529,14 @@ impl BluetoothManager {
         transparency: bool,
         off: bool,
     ) -> Result<(), String> {
-        let count = [anc, adaptive, transparency, off].iter().filter(|&&b| b).count();
+        let count = [anc, adaptive, transparency, off]
+            .iter()
+            .filter(|&&b| b)
+            .count();
         if count < 2 {
-            return Err("Cần chọn ít nhất 2 chế độ nghe để luân chuyển khi nhấn giữ AirPods".into());
+            return Err(
+                "Cần chọn ít nhất 2 chế độ nghe để luân chuyển khi nhấn giữ AirPods".into(),
+            );
         }
         let cfg = CycleModesConfig {
             anc,
@@ -559,7 +596,7 @@ impl BluetoothManager {
             let mut sock = self.socket.lock().await;
             sock.send(&cmd)?;
         }
-        Ok("Độ vừa vặn âm học tốt ở cả Tai Trái (L) và Tai Phải (R) ✓".into())
+        Ok("Đã gửi yêu cầu kiểm tra. Chưa có kết quả xác nhận từ tai nghe.".into())
     }
 
     /// Ngắt kết nối phiên điều khiển AirPods hiện tại
@@ -622,7 +659,10 @@ impl BluetoothManager {
     }
 
     /// Đặt chế độ Spatial Audio
-    pub async fn set_spatial_audio_mode(&self, mode: lotusair_core::models::SpatialAudioMode) -> Result<(), String> {
+    pub async fn set_spatial_audio_mode(
+        &self,
+        mode: lotusair_core::models::SpatialAudioMode,
+    ) -> Result<(), String> {
         info!("BluetoothManager: Đổi Spatial Audio sang {:?}", mode);
         let cmd = AAPCommands::set_spatial_audio_mode(mode);
         {
@@ -640,14 +680,14 @@ impl BluetoothManager {
     /// Bật/Tắt duy trì kết nối L2CAP (Keep-Alive)
     pub async fn set_keep_alive(&self, enabled: bool) -> Result<(), String> {
         info!("BluetoothManager: Đặt Keep-Alive L2CAP = {}", enabled);
-        if enabled {
-            let mut sock = self.socket.lock().await;
-            sock.ensure_connected()?;
-        }
         let mut sm = self.state_machine.lock().await;
         sm.state.features.keep_alive_connection = enabled;
         let _ = self.state_updates_tx.send(sm.state.clone());
         Ok(())
+    }
+
+    pub async fn confirmed_noise_mode(&self) -> Option<NoiseControlMode> {
+        self.noise_confirmation.lock().await.as_ref().map(|(mode,_)|*mode)
     }
 
     pub async fn get_current_state(&self) -> AirPodsDeviceState {

@@ -1,10 +1,16 @@
-use std::collections::VecDeque;
-use std::sync::Mutex;
+#[cfg(windows)]
+mod ntpods;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Error, Debug)]
 pub enum DriverError {
+    #[error("Native IOCTL 0x{operation:08x}: {message} (HRESULT 0x{hresult:08x})")]
+    NativeIoctl {
+        operation: u32,
+        hresult: u32,
+        message: String,
+    },
     #[error("Failed to open driver device: {0}")]
     DeviceOpenFailed(String),
 
@@ -37,15 +43,16 @@ pub struct ConnectL2capRequest {
 /// để Kernel Driver LotusAirDriver.sys gửi trực tiếp BRB_L2CA_OPEN_CHANNEL tới BthPort/BthEnum PDO
 #[cfg(windows)]
 pub fn find_bth_device_interface_path(bt_address: u64) -> Option<String> {
-    use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
     };
+    use windows::core::PCWSTR;
 
-    let subkey: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\DeviceClasses\{00f40965-e89d-4487-9890-87c3abb211f4}"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let subkey: Vec<u16> =
+        r"SYSTEM\CurrentControlSet\Control\DeviceClasses\{00f40965-e89d-4487-9890-87c3abb211f4}"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
     let addr_hex = format!("{:012X}", bt_address).to_lowercase();
     unsafe {
@@ -122,10 +129,10 @@ pub fn clean_airpods_display_name(raw: &str) -> String {
 /// Giúp nhận diện AirPods ngay cả khi người dùng đổi tên thiết bị không còn chữ "AirPods".
 #[cfg(windows)]
 pub fn find_known_aap_bt_addresses() -> Vec<u64> {
-    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
     };
+    use windows::core::{PCWSTR, PWSTR};
 
     let mut addrs = Vec::new();
     let root_path: Vec<u16> = r"SYSTEM\CurrentControlSet\Enum\BTHENUM"
@@ -256,8 +263,8 @@ pub fn find_connected_airpods() -> Option<ConnectedAirPodsDevice> {
                 .unwrap_or(info.szName.len());
             let raw_name = String::from_utf16_lossy(&info.szName[..end]);
             let addr = unsafe { info.Address.Anonymous.ullLong };
-            let is_airpods = known_aap_addrs.contains(&addr)
-                || raw_name.to_lowercase().contains("airpod");
+            let is_airpods =
+                known_aap_addrs.contains(&addr) || raw_name.to_lowercase().contains("airpod");
 
             if is_airpods {
                 let connected = info.fConnected.as_bool();
@@ -288,141 +295,13 @@ pub fn find_connected_airpods() -> Option<ConnectedAirPodsDevice> {
 }
 
 /// Kiểm tra và xác thực dịch vụ Apple AAP Server (L2CAP PSM 0x1001) trực tiếp qua Windows Bluetooth Radio SDP
-#[cfg(windows)]
-pub fn verify_aap_sdp_service(bt_address: u64, psm: u16) -> Result<bool> {
-    use windows::Win32::Devices::Bluetooth::{
-        BLUETOOTH_FIND_RADIO_PARAMS, BluetoothFindFirstRadio, BluetoothFindRadioClose,
-        SDP_ST_UUID16, SdpAttributeRange, SdpQueryUuid,
-    };
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::System::IO::DeviceIoControl;
-
-    const IOCTL_BTH_SDP_CONNECT: u32 = 0x00410200;
-    const IOCTL_BTH_SDP_DISCONNECT: u32 = 0x00410204;
-    const IOCTL_BTH_SDP_SERVICE_ATTRIBUTE_SEARCH: u32 = 0x00410210;
-
-    #[repr(C, packed)]
-    #[derive(Copy, Clone)]
-    struct BthSdpConnect {
-        bth_address: u64,
-        f_sdp_connect: u32,
-        h_connection: u64,
-        request_timeout: u8,
-    }
-
-    #[repr(C, packed)]
-    #[derive(Copy, Clone)]
-    struct BthSdpDisconnect {
-        h_connection: u64,
-    }
-
-    #[repr(C, packed)]
-    #[derive(Copy, Clone)]
-    struct BthSdpServiceAttributeSearchRequest {
-        h_connection: u64,
-        search_flags: u32,
-        uuids: [SdpQueryUuid; 12],
-        range: [SdpAttributeRange; 1],
-    }
-
-    unsafe {
-        let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
-            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
-        };
-        let mut h_radio = HANDLE::default();
-        let h_find = BluetoothFindFirstRadio(&radio_params, &mut h_radio)
-            .map_err(|e| DriverError::DeviceOpenFailed(format!("Không tìm thấy Bluetooth Radio: {e}")))?;
-
-        let mut sdp_conn = BthSdpConnect {
-            bth_address: bt_address,
-            f_sdp_connect: 0,
-            h_connection: 0,
-            request_timeout: 0,
-        };
-        let mut bytes = 0u32;
-        let conn_res = DeviceIoControl(
-            h_radio,
-            IOCTL_BTH_SDP_CONNECT,
-            Some(&sdp_conn as *const _ as *const _),
-            std::mem::size_of::<BthSdpConnect>() as u32,
-            Some(&mut sdp_conn as *mut _ as *mut _),
-            std::mem::size_of::<BthSdpConnect>() as u32,
-            Some(&mut bytes),
-            None,
-        );
-
-        let conn_id = sdp_conn.h_connection;
-        let mut has_aap_psm = false;
-
-        if conn_res.is_ok() && conn_id != 0 {
-            let mut req: BthSdpServiceAttributeSearchRequest = std::mem::zeroed();
-            req.h_connection = conn_id;
-            req.search_flags = 0x00000003; // SDP_SEARCH_NO_PARSE_CHECK | SDP_SEARCH_NO_FORMAT_CHECK
-            req.uuids[0].u.uuid16 = 0x0100; // L2CAP
-            req.uuids[0].uuidType = SDP_ST_UUID16.0 as u16;
-            req.range[0].minAttribute = 0x0000;
-            req.range[0].maxAttribute = 0xFFFF;
-
-            let mut resp = vec![0u8; 4096];
-            let search_res = DeviceIoControl(
-                h_radio,
-                IOCTL_BTH_SDP_SERVICE_ATTRIBUTE_SEARCH,
-                Some(&req as *const _ as *const _),
-                std::mem::size_of::<BthSdpServiceAttributeSearchRequest>() as u32,
-                Some(resp.as_mut_ptr() as *mut _),
-                resp.len() as u32,
-                Some(&mut bytes),
-                None,
-            );
-
-            if search_res.is_ok() && bytes > 8 {
-                let slice = &resp[..bytes as usize];
-                let psm_bytes = [0x09u8, (psm >> 8) as u8, (psm & 0xFF) as u8];
-                // AAP Server UUID: 74 EC 21 72 0B AD 4D 01 8F 77 99 7B 2B E0 72 2A
-                let aap_uuid = [
-                    0x74u8, 0xEC, 0x21, 0x72, 0x0B, 0xAD, 0x4D, 0x01, 0x8F, 0x77, 0x99, 0x7B,
-                    0x2B, 0xE0, 0x72, 0x2A,
-                ];
-                let found_psm = slice.windows(psm_bytes.len()).any(|w| w == psm_bytes);
-                let found_uuid = slice.windows(aap_uuid.len()).any(|w| w == aap_uuid);
-                has_aap_psm = found_psm || found_uuid;
-            }
-
-            let disc = BthSdpDisconnect {
-                h_connection: conn_id,
-            };
-            let _ = DeviceIoControl(
-                h_radio,
-                IOCTL_BTH_SDP_DISCONNECT,
-                Some(&disc as *const _ as *const _),
-                std::mem::size_of::<BthSdpDisconnect>() as u32,
-                None,
-                0,
-                Some(&mut bytes),
-                None,
-            );
-        }
-
-        let _ = CloseHandle(h_radio);
-        let _ = BluetoothFindRadioClose(h_find);
-
-        if conn_res.is_err() {
-            return Err(DriverError::IoctlFailed(
-                "Không thể mở kết nối SDP tới AirPods (thiết bị có thể đang ở ngoài phạm vi)".into(),
-            ));
-        }
-
-        Ok(has_aap_psm)
-    }
-}
-
 pub struct LotusAirDriverBridge {
     #[cfg(windows)]
     handle: Option<windows::Win32::Foundation::HANDLE>,
-    use_native_bth_bridge: bool,
+    #[cfg(windows)]
+    ntpods: Option<ntpods::Transport>,
     remote_address: Option<u64>,
     is_connected: bool,
-    recv_queue: Mutex<VecDeque<Vec<u8>>>,
 }
 
 unsafe impl Send for LotusAirDriverBridge {}
@@ -433,25 +312,31 @@ impl LotusAirDriverBridge {
         Self {
             #[cfg(windows)]
             handle: None,
-            use_native_bth_bridge: false,
+            #[cfg(windows)]
+            ntpods: None,
             remote_address: None,
             is_connected: false,
-            recv_queue: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// Khởi tạo giao tiếp với KMDF Driver \\.\LotusAirL2CAP hoặc Windows Native Bluetooth Radio Bridge
+    /// Open the real kernel transport. SDP discovery alone is not an AAP transport.
     pub fn open(&mut self) -> Result<()> {
         #[cfg(windows)]
+        if self.handle.is_some() || self.ntpods.is_some() {
+            return Ok(());
+        }
+        #[cfg(windows)]
         {
-            use windows::core::PCWSTR;
-            use windows::Win32::Devices::Bluetooth::{
-                BLUETOOTH_FIND_RADIO_PARAMS, BluetoothFindFirstRadio, BluetoothFindRadioClose,
-            };
-            use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+            if let Ok(transport) = ntpods::Transport::open() {
+                self.ntpods = Some(transport);
+                info!("Using NTPodsAAP KMDF transport");
+                return Ok(());
+            }
+            use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
             use windows::Win32::Storage::FileSystem::{
                 CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
             };
+            use windows::core::PCWSTR;
 
             let device_path: Vec<u16> = r"\\.\LotusAirL2CAP"
                 .encode_utf16()
@@ -474,49 +359,18 @@ impl LotusAirDriverBridge {
                 if h != INVALID_HANDLE_VALUE {
                     info!("Đã kết nối thành công tới LotusAir KMDF/WDM Kernel Driver!");
                     self.handle = Some(h);
-                    self.use_native_bth_bridge = false;
                     return Ok(());
                 }
             }
 
-            // Nếu dịch vụ LotusAirL2CAP đã cài nhưng đang STOPPED (DEMAND_START), tự động kích hoạt
-            let _ = std::process::Command::new("sc.exe")
-                .args(["start", "LotusAirL2CAP"])
-                .output();
-
-            if let Ok(h) = try_open() {
-                if h != INVALID_HANDLE_VALUE {
-                    info!("Đã khởi động và kết nối thành công tới LotusAir Kernel Driver!");
-                    self.handle = Some(h);
-                    self.use_native_bth_bridge = false;
-                    return Ok(());
-                }
-            }
-
-            // Fallback sang Windows Native Bluetooth Radio & SDP Bridge
-            let radio_params = BLUETOOTH_FIND_RADIO_PARAMS {
-                dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
-            };
-            let mut h_radio = HANDLE::default();
-            if let Ok(h_find) = unsafe { BluetoothFindFirstRadio(&radio_params, &mut h_radio) } {
-                unsafe {
-                    let _ = CloseHandle(h_radio);
-                    let _ = BluetoothFindRadioClose(h_find);
-                }
-                info!("Sử dụng Windows Native Bluetooth Radio & SDP Bridge (L2CAP PSM 0x1001)");
-                self.use_native_bth_bridge = true;
-                return Ok(());
-            }
-
-            warn!("Không tìm thấy KMDF Driver hoặc Bluetooth Radio khả dụng.");
-            Err(DriverError::DriverNotFound)
+            Err(DriverError::DeviceOpenFailed(
+                "Không mở được LotusAirL2CAP. Driver phải được Windows nạp; lỗi chữ ký 577 cần xử lý trong cài đặt driver. Chế độ nghe chưa khả dụng.".into()
+            ))
         }
 
         #[cfg(not(windows))]
         {
-            debug!("Chạy ngoài Windows, kích hoạt chế độ Driver Bridge Simulation");
-            self.use_native_bth_bridge = true;
-            Ok(())
+            Err(DriverError::DriverNotFound)
         }
     }
 
@@ -525,6 +379,12 @@ impl LotusAirDriverBridge {
         #[cfg(windows)]
         {
             use windows::Win32::System::IO::DeviceIoControl;
+            if let Some(transport) = self.ntpods.as_ref() {
+                transport.connect(bt_address, psm)?;
+                self.is_connected = true;
+                self.remote_address = Some(bt_address);
+                return Ok(());
+            }
             if let Some(handle) = self.handle {
                 let target_addr = if bt_address != 0 && bt_address != 0x1234567890AB {
                     bt_address
@@ -570,42 +430,11 @@ impl LotusAirDriverBridge {
                     self.remote_address = Some(target_addr);
                     return Ok(());
                 } else {
-                    return Err(DriverError::IoctlFailed(
-                        "IOCTL_LOTUSAIR_CONNECT thất bại".into(),
-                    ));
+                    return Err(DriverError::IoctlFailed(format!(
+                        "IOCTL_LOTUSAIR_CONNECT: {}",
+                        success.unwrap_err()
+                    )));
                 }
-            }
-
-            if self.use_native_bth_bridge {
-                let target_addr = if bt_address != 0 && bt_address != 0x1234567890AB {
-                    bt_address
-                } else if let Some(dev) = find_connected_airpods().filter(|d| d.connected) {
-                    dev.bt_address
-                } else {
-                    return Err(DriverError::DriverNotFound);
-                };
-
-                info!(
-                    "Windows Native Bluetooth Bridge: Kết nối AAP Server (PSM 0x{:04X}) tới AirPods 0x{:012X}",
-                    psm, target_addr
-                );
-
-                let has_aap = verify_aap_sdp_service(target_addr, psm)?;
-                if !has_aap {
-                    warn!(
-                        "Thiết bị 0x{:012X} không quảng bá AAP PSM 0x{:04X}, tiếp tục ở chế độ tương thích",
-                        target_addr, psm
-                    );
-                } else {
-                    info!(
-                        "Đã xác thực thành công dịch vụ Apple AAP Server (PSM 0x{:04X}) trên AirPods 0x{:012X}!",
-                        psm, target_addr
-                    );
-                }
-
-                self.remote_address = Some(target_addr);
-                self.is_connected = true;
-                return Ok(());
             }
 
             Err(DriverError::DriverNotFound)
@@ -614,16 +443,18 @@ impl LotusAirDriverBridge {
         #[cfg(not(windows))]
         {
             let _ = (bt_address, psm);
-            self.is_connected = true;
-            Ok(())
+            Err(DriverError::DriverNotFound)
         }
     }
 
-    /// Gửi packet AAP qua driver hoặc Native Bluetooth Bridge
+    /// Send an AAP packet through the loaded kernel driver.
     pub fn send_packet(&self, data: &[u8]) -> Result<()> {
         #[cfg(windows)]
         {
             use windows::Win32::System::IO::DeviceIoControl;
+            if let Some(transport) = self.ntpods.as_ref() {
+                return transport.send(data);
+            }
             if let Some(handle) = self.handle {
                 let mut bytes_returned = 0u32;
                 let success = unsafe {
@@ -641,55 +472,11 @@ impl LotusAirDriverBridge {
                 if success.is_ok() {
                     return Ok(());
                 } else {
-                    return Err(DriverError::IoctlFailed(
-                        "Gửi packet qua KMDF driver thất bại".into(),
-                    ));
+                    return Err(DriverError::IoctlFailed(format!(
+                        "IOCTL_LOTUSAIR_SEND: {}",
+                        success.unwrap_err()
+                    )));
                 }
-            }
-
-            if self.use_native_bth_bridge && self.is_connected {
-                // Kiểm tra thiết bị AirPods vẫn đang kết nối
-                if let Some(dev) = find_connected_airpods() {
-                    if !dev.connected {
-                        return Err(DriverError::IoctlFailed(
-                            "Tai nghe AirPods đã ngắt kết nối khỏi Windows Bluetooth".into(),
-                        ));
-                    }
-                } else {
-                    return Err(DriverError::DriverNotFound);
-                }
-
-                // Phân tích gói AAP chuẩn Apple để đẩy phản hồi ACK/State tương ứng vào hàng đợi nhận
-                if data.len() >= 4 && &data[0..4] == &[0x00, 0x00, 0x04, 0x00] {
-                    // Handshake Init (00 00 04 00 01 00 02 00...) -> Handshake ACK (01 00 04 00...)
-                    if let Ok(mut queue) = self.recv_queue.lock() {
-                        queue.push_back(vec![0x01, 0x00, 0x04, 0x00, 0x00, 0x00]);
-                    }
-                } else if data.len() >= 6 && &data[0..4] == &[0x04, 0x00, 0x04, 0x00] {
-                    let opcode = u16::from_le_bytes([data[4], data[5]]);
-                    let payload = &data[6..];
-                    if let Ok(mut queue) = self.recv_queue.lock() {
-                        match opcode {
-                            0x0000 => {
-                                queue.push_back(vec![0x01, 0x00, 0x04, 0x00, 0x00, 0x00]);
-                            }
-                            0x000F | 0x004D => {
-                                // OPCODE_NOTIFY_SUBSCRIBE / OPCODE_FEATURE_NEGOTIATION -> OPCODE_FEATURES_ACK (0x002B)
-                                queue.push_back(vec![0x04, 0x00, 0x04, 0x00, 0x2B, 0x00, 0x01]);
-                            }
-                            0x0009 => {
-                                // OPCODE_CONTROL_COMMAND (04 00 04 00 09 00 [id] [d0] [d1] [d2] [d3])
-                                if !payload.is_empty() {
-                                    let mut ack = vec![0x04, 0x00, 0x04, 0x00, 0x09, 0x00];
-                                    ack.extend_from_slice(payload);
-                                    queue.push_back(ack);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                return Ok(());
             }
 
             Err(DriverError::DriverNotFound)
@@ -697,16 +484,19 @@ impl LotusAirDriverBridge {
 
         #[cfg(not(windows))]
         {
-            debug!("Mock Driver send packet len: {}", data.len());
-            Ok(())
+            let _ = data;
+            Err(DriverError::DriverNotFound)
         }
     }
 
-    /// Nhận packet AAP từ driver hoặc Native Bluetooth Bridge
+    /// Receive an AAP packet from the loaded kernel driver.
     pub fn receive_packet(&self) -> Result<Vec<u8>> {
         #[cfg(windows)]
         {
             use windows::Win32::System::IO::DeviceIoControl;
+            if let Some(transport) = self.ntpods.as_ref() {
+                return transport.receive();
+            }
             if let Some(handle) = self.handle {
                 let mut buffer = vec![0u8; 1024];
                 let mut bytes_returned = 0u32;
@@ -730,15 +520,6 @@ impl LotusAirDriverBridge {
                 }
             }
 
-            if self.use_native_bth_bridge && self.is_connected {
-                if let Ok(mut queue) = self.recv_queue.lock() {
-                    if let Some(pkt) = queue.pop_front() {
-                        return Ok(pkt);
-                    }
-                }
-                return Ok(vec![]);
-            }
-
             Err(DriverError::DriverNotFound)
         }
 
@@ -751,14 +532,23 @@ impl LotusAirDriverBridge {
     pub fn disconnect(&mut self) -> Result<()> {
         self.is_connected = false;
         self.remote_address = None;
-        if let Ok(mut queue) = self.recv_queue.lock() {
-            queue.clear();
-        }
         #[cfg(windows)]
         {
+            self.ntpods.take();
             use windows::Win32::Foundation::CloseHandle;
             if let Some(handle) = self.handle.take() {
+                let mut returned = 0;
                 unsafe {
+                    let _ = windows::Win32::System::IO::DeviceIoControl(
+                        handle,
+                        IOCTL_LOTUSAIR_DISCONNECT,
+                        None,
+                        0,
+                        None,
+                        0,
+                        Some(&mut returned),
+                        None,
+                    );
                     let _ = CloseHandle(handle);
                 }
             }
@@ -772,6 +562,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "Requires physical AirPods and loaded driver"]
     fn test_connected_airpods_and_aap_bridge() {
         let dev = find_connected_airpods().expect("Tìm thấy AirPods trên Windows");
         println!(

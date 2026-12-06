@@ -1,0 +1,398 @@
+import { Slider, Switch, LineEdit, ComboBox, ScrollView, CheckBox, Palette } from "std-widgets.slint";
+
+export struct Output { name: string, id: string, selected: bool }
+export struct ModeChoice { name: string, value: int, icon: string }
+export struct Setting { key: string, label: string, value: bool, hardware: bool }
+
+component Icon inherits Image {
+    in property <string> name;
+    width: 18px; height: 18px; image-fit: contain;
+    source: root.name == "connected" ? @image-url("../assets/icons/connected.svg") : root.name == "back" ? @image-url("../assets/icons/back.svg") : root.name == "headphones" ? @image-url("../assets/icons/headphones.svg") : root.name == "case" ? @image-url("../assets/icons/case.svg") : root.name == "speaker" ? @image-url("../assets/icons/speaker.svg") : root.name == "anc" ? @image-url("../assets/icons/anc.svg") : root.name == "off" ? @image-url("../assets/icons/off.svg") : root.name == "adaptive" ? @image-url("../assets/icons/adaptive.svg") : root.name == "transparency" ? @image-url("../assets/icons/transparency.svg") : root.name == "settings" ? @image-url("../assets/icons/settings.svg") : root.name == "play" ? @image-url("../assets/icons/play.svg") : root.name == "pause" ? @image-url("../assets/icons/pause.svg") : root.name == "previous" ? @image-url("../assets/icons/previous.svg") : root.name == "next" ? @image-url("../assets/icons/next.svg") : root.name == "connect" ? @image-url("../assets/icons/connect.svg") : root.name == "volume" ? @image-url("../assets/icons/volume.svg") : root.name == "check" ? @image-url("../assets/icons/check.svg") : root.name == "close" ? @image-url("../assets/icons/close.svg") : root.name == "bolt" ? @image-url("../assets/icons/bolt.svg") : root.name == "spatial" ? @image-url("../assets/icons/spatial.svg") : @image-url("../assets/icons/headphones.svg");
+}
+component Label inherits Text {
+    color: #1d1d1f; font-family: "Segoe UI"; font-size: 13px;
+}
+component Card inherits Rectangle {
+    background: #f0f2f5; border-radius: 16px;
+    border-width: 1px; border-color: #ffffffb0;
+}
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <string> icon-name: root.text == "Quay lại" ? "back" : root.text == "Cài đặt" ? "settings" : root.text == "⏮" ? "previous" : root.text == "⏭" ? "next" : root.text == "Phát" ? "play" : root.text == "Tạm dừng" ? "pause" : "";
+    in property <bool> enabled: true;
+    in property <bool> selected: false;
+    in property <bool> stacked: false;
+    in property <bool> pill: false;
+    in property <bool> icon-only: false;
+    callback clicked();
+    min-height: root.stacked ? 52px : 32px;
+    horizontal-stretch: 1;
+    border-radius: root.pill ? 22px : 12px;
+    background: root.pill ? #1d1d1f : root.selected ? #ffffff : touch.pressed ? #e0e4ea : touch.has-hover ? #e9edf2 : #f5f6f8;
+    border-width: root.pill ? 0px : 1px; border-color: #dce0e6;
+    animate background { duration: 120ms; }
+    opacity: root.enabled ? 1 : 0.55;
+    accessible-role: button; accessible-label: root.text; accessible-enabled: root.enabled;
+    if root.stacked : VerticalLayout {
+        padding: 6px; spacing: 4px;
+        HorizontalLayout { Rectangle { background: transparent; } Icon { name: root.icon-name; width: 20px; height: 20px; } Rectangle { background: transparent; } }
+        Label { text: root.text; horizontal-alignment: center; font-size: 11px; }
+    }
+    if !root.stacked : HorizontalLayout {
+        padding-left: 9px; padding-right: 9px; padding-top: 0px; padding-bottom: 0px;
+        spacing: 6px; alignment: center;
+        if root.icon-name != "" : Rectangle {
+            width: 18px; vertical-stretch: 1; background: transparent;
+            Icon { name: root.icon-name; x: 0px; y: (parent.height - self.height) / 2; }
+        }
+        if !root.icon-only && root.text != "⏮" && root.text != "⏭" : Label {
+            text: root.text; color: root.pill ? white : #1d1d1f;
+            vertical-stretch: 1; vertical-alignment: center; horizontal-alignment: center; overflow: elide;
+        }
+    }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component ModePicker inherits Rectangle {
+    in property <[ModeChoice]> choices: [ {name: "Tắt", value: 1, icon: "off"}, {name: "Xuyên âm", value: 3, icon: "transparency"}, {name: "Thích ứng", value: 4, icon: "adaptive"}, {name: "Khử ồn", value: 2, icon: "anc"} ];
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback chosen(int);
+    background: #e9edf2; border-radius: 18px;
+    height: 76px;
+    HorizontalLayout {
+        padding: 4px; spacing: 3px;
+        for item in root.choices : Rectangle {
+            border-radius: 14px;
+            background: root.selected == item.value ? white : area.has-hover && root.enabled ? #f2f4f7 : transparent;
+            drop-shadow-blur: root.selected == item.value ? 7px : 0px;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-color: root.selected == item.value ? #00000014 : transparent;
+            animate background { duration: 160ms; }
+            opacity: root.enabled ? 1 : 0.6;
+            accessible-role: button; accessible-label: item.name; accessible-enabled: root.enabled;
+            VerticalLayout {
+                padding-top: 10px; padding-bottom: 9px; spacing: 6px;
+                HorizontalLayout { alignment: center; Icon { name: item.icon; width: 24px; height: 24px; } }
+                Label { text: item.name; font-size: 11px; font-weight: root.selected == item.value ? 600 : 400; horizontal-alignment: center; }
+            }
+            area := TouchArea { enabled: root.enabled; clicked => { root.chosen(item.value); } }
+        }
+    }
+}
+
+component Battery inherits VerticalLayout {
+    in property <string> label;
+    in property <string> level;
+    in property <int> percent;
+    in property <bool> charging;
+    spacing: 4px;
+    Label { text: root.label; color: #747884; horizontal-alignment: center; font-size: 11px; }
+    HorizontalLayout {
+        alignment: center; spacing: 5px;
+        Rectangle {
+            width: 23px; height: 12px; background: transparent;
+            Rectangle { width: 20px; height: 11px; border-radius: 3px; border-width: 1.2px; border-color: #4a4a4f; background: transparent;
+                Rectangle { x: 2px; y: 2px; width: 16px * max(0, min(100,root.percent)) / 100; height: 7px; border-radius: 1px; background: root.percent < 20 ? #ed564f : #34c759; }
+            }
+            Rectangle { x: 21px; y: 3px; width: 2px; height: 5px; border-radius: 1px; background: #4a4a4f; }
+        }
+        if root.charging : Icon { name: "bolt"; width: 10px; height: 12px; }
+    }
+    Label { text: root.level; color: #1d1d1f; horizontal-alignment: center; font-weight: 600; font-size: 12px; }
+}
+
+export component LotusWindow inherits Window {
+    title: "LotusAir";
+    init => { Palette.color-scheme = ColorScheme.light; }
+    width: root.popup ? 320px : 360px;
+    height: root.popup ? 320px : 820px;
+    background: root.popup ? transparent : #f8fafc;
+    no-frame: true;
+    always-on-top: true;
+    default-font-family: "Segoe UI";
+    in-out property <bool> popup: false;
+    in-out property <float> reveal: 0;
+    in-out property <float> panel-progress: 0;
+    animate panel-progress { duration: 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    in-out property <float> float-offset: 0;
+    in-out property <float> countdown: 1;
+    in-out property <bool> settings: false;
+    in-out property <string> device-name: "AirPods";
+    in-out property <bool> connected: false;
+    in-out property <bool> engine-ready: false;
+    in-out property <string> engine-status: "Đang kiểm tra engine…";
+    in-out property <string> message;
+    in-out property <bool> busy: false;
+    in-out property <int> mode: 0;
+    in-out property <bool> volume-editing: false;
+    in-out property <bool> adaptive-editing: false;
+    in-out property <bool> case-editing: false;
+    in-out property <bool> conversation: false;
+    in-out property <float> volume: 50;
+    in-out property <float> adaptive: 50;
+    in-out property <float> case-volume: 80;
+    in-out property <int> left-percent;
+    in-out property <int> right-percent;
+    in-out property <int> case-percent;
+    in-out property <string> left-level: "—";
+    in-out property <string> right-level: "—";
+    in-out property <string> case-level: "—";
+    in-out property <bool> left-charging;
+    in-out property <bool> right-charging;
+    in-out property <bool> case-charging;
+    in-out property <image> earbuds-artwork;
+    in-out property <image> case-artwork;
+    in-out property <[Output]> outputs;
+    in-out property <[Setting]> options;
+    in-out property <string> media-title: "Chưa có nội dung đang phát";
+    in-out property <string> media-artist;
+    in-out property <bool> playing;
+    in-out property <string> new-name;
+    in-out property <int> spatial: 0;
+    in-out property <int> left-action;
+    in-out property <int> right-action;
+    in-out property <bool> cycle-anc: true;
+    in-out property <bool> cycle-adaptive: true;
+    in-out property <bool> cycle-transparency: true;
+    in-out property <bool> cycle-off;
+    callback dismiss();
+    callback takeover();
+    callback set-mode(int);
+    callback set-volume(float);
+    callback set-adaptive(float);
+    callback select-output(string);
+    callback media(string);
+    callback toggle-option(string, bool);
+    callback rename(string);
+    callback set-spatial(int);
+    callback set-stem(string, int);
+    callback set-cycle(bool, bool, bool, bool);
+    callback set-case-volume(float);
+    callback fit-test();
+    callback disconnect();
+    callback diagnostics();
+
+    if root.popup : Rectangle {
+        x: 0px; y: (1 - root.reveal) * 28px;
+        width: parent.width; height: parent.height;
+        background: @linear-gradient(135deg, #ffffff, #edf4fa);
+        border-radius: 28px; border-width: 0px;
+        opacity: min(1, max(0, root.reveal));
+        Rectangle { x: 22px; y: 0px; width: (parent.width - 44px) * root.countdown; height: 3px; background: #1d1d1f; }
+        VerticalLayout {
+            padding: 18px; spacing: 10px;
+            Label { text: root.device-name; font-size: 16px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+            Rectangle {
+                height: 142px; background: transparent;
+                Image { x: 0px; y: -root.float-offset * 1px; width: parent.width / 2; height: parent.height;
+                    source: root.earbuds-artwork; image-fit: contain;
+                }
+                Image { x: parent.width / 2; y: root.float-offset * 0.7px; width: parent.width / 2; height: parent.height;
+                    source: root.case-artwork; image-fit: contain;
+                }
+            }
+            HorizontalLayout {
+                Battery { label: "L"; level: root.left-level; percent: root.left-percent; charging: root.left-charging; }
+                Battery { label: "R"; level: root.right-level; percent: root.right-percent; charging: root.right-charging; }
+                Battery { label: "Hộp sạc"; level: root.case-level; percent: root.case-percent; charging: root.case-charging; }
+            }
+            Button { text: "Xong"; pill: true; height: 40px; clicked => { root.dismiss(); } }
+        }
+    }
+    if !root.popup : Rectangle {
+        width: parent.width; height: parent.height;
+        y: (1 - root.panel-progress) * 14px;
+        opacity: root.panel-progress;
+        background: #f8fafc; border-radius: 14px;
+        VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        HorizontalLayout {
+            Label { text: "LOTUSAIR"; color: #747884; font-size: 11px; font-weight: 700; vertical-alignment: center; }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            if !root.popup : Button { text: root.settings ? "Quay lại" : "Cài đặt"; width: 98px; height: 32px; clicked => { root.settings = !root.settings; body-scroll.content-y = 0px; } }
+            Button { text: "Đóng"; icon-name: "close"; icon-only: true; width: 32px; height: 32px; clicked => { root.dismiss(); } }
+        }
+        body-scroll := ScrollView {
+            content-width: self.width - (root.settings ? 10px : 0px);
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            VerticalLayout {
+                padding: 0px;
+                padding-bottom: root.settings ? 18px : 0px;
+                spacing: 8px;
+        HorizontalLayout {
+            spacing: 6px;
+            Label { text: root.device-name; font-size: 18px; font-weight: 600; overflow: elide; horizontal-stretch: 0; vertical-alignment: center; }
+            if root.connected : Rectangle {
+                width: 17px; vertical-stretch: 1; background: transparent;
+                Icon { name: "connected"; width: 17px; height: 17px; y: (parent.height - self.height) / 2; }
+            }
+            Rectangle { background: transparent; horizontal-stretch: 1; }
+        }
+        if !root.settings : Rectangle {
+            height: (self.width - 8px) / 2;
+            background: transparent;
+            Card {
+                x: 0px; y: 0px;
+                width: (parent.width - 8px) / 2;
+                height: parent.height;
+                VerticalLayout {
+                    padding: 10px; spacing: 8px;
+                    Label { text: "PIN"; font-size: 10px; font-weight: 600; color: #747884; }
+                    Rectangle { background: transparent; vertical-stretch: 1; }
+                    HorizontalLayout {
+                        height: 64px;
+                        Battery { label: "L"; level: root.left-level; percent: root.left-percent; charging: root.left-charging; }
+                        Battery { label: "R"; level: root.right-level; percent: root.right-percent; charging: root.right-charging; }
+                        Battery { label: "Hộp"; level: root.case-level; percent: root.case-percent; charging: root.case-charging; }
+                    }
+                    Rectangle { background: transparent; vertical-stretch: 1; }
+                }
+            }
+            Card {
+                x: (parent.width + 8px) / 2; y: 0px;
+                width: (parent.width - 8px) / 2;
+                height: parent.height;
+                VerticalLayout {
+                    padding: 10px; spacing: 5px;
+                    Label { text: root.media-title; overflow: elide; font-weight: 600; font-size: 11px; }
+                    Label { text: root.media-artist; color: #666a73; overflow: elide; font-size: 10px; }
+                    Rectangle { background: transparent; vertical-stretch: 1; }
+                    HorizontalLayout {
+                        height: 34px;
+                        spacing: 3px;
+                        Button { text: "⏮"; icon-only: true; clicked => { root.media("previous"); } }
+                        Button { text: root.playing ? "Tạm dừng" : "Phát"; icon-only: true; clicked => { root.media("toggle"); } }
+                        Button { text: "⏭"; icon-only: true; clicked => { root.media("next"); } }
+                    }
+                }
+            }
+        }
+        if !root.settings : Card {
+            VerticalLayout {
+                padding: 10px; spacing: 6px;
+                HorizontalLayout {
+                    Label { text: "Âm thanh"; font-weight: 600; }
+                    Label { text: round(root.volume) + "%"; horizontal-alignment: right; color: #666a73; }
+                }
+                Slider { minimum: 0; maximum: 100; value <=> root.volume;
+                    changed => { root.volume-editing = true; root.set-volume(self.value); }
+                    released => { root.set-volume(self.value); }
+                }
+            }
+        }
+        if root.popup : Rectangle { vertical-stretch: 1; background: transparent; }
+        if !root.popup : VerticalLayout {
+                padding: 0px;
+                spacing: 8px;
+                Card {
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        Label { text: root.engine-status; wrap: word-wrap; color: root.engine-ready ? #229f4b : #9a5c13; font-size: 12px; }
+                        Button { text: root.busy ? "Đang kết nối…" : "Chuyển âm thanh sang PC"; icon-name: "connect"; enabled: !root.busy; clicked => { root.takeover(); } }
+                    }
+                }
+                if root.message != "" : Label { text: root.message; wrap: word-wrap; color: #9a5c13; }
+                VerticalLayout {
+                    spacing: 6px;
+                    Label { text: "CHẾ ĐỘ NGHE"; font-size: 11px; font-weight: 600; color: #747884; }
+                    ModePicker { selected: root.mode; enabled: root.engine-ready && !root.busy; chosen(mode) => { root.set-mode(mode); } }
+                    if root.mode == 4 : Slider { minimum: 0; maximum: 100; value <=> root.adaptive; enabled: root.engine-ready; changed => { root.adaptive-editing = true; } released => { root.adaptive-editing = false; root.set-adaptive(self.value); } }
+                }
+                if !root.settings : Card {
+                    VerticalLayout {
+                        padding: 10px; spacing: 5px;
+                        Label { text: "Thiết bị đầu ra"; font-weight: 600; }
+                        for output in root.outputs : Button { icon-name: output.selected ? "check" : "speaker"; text: output.name; clicked => { root.select-output(output.id); } }
+                    }
+                }
+                if !root.settings : VerticalLayout {
+                        spacing: 6px;
+                        Label { text: "Âm thanh không gian"; font-weight: 600; }
+                        ModePicker { choices: [{ name: "Tắt", value: 0, icon: "off" }, {name: "Cố định", value: 1, icon: "spatial"}, {name: "Theo dõi đầu", value: 2, icon: "headphones"}];
+                            selected: root.spatial; enabled: root.engine-ready && !root.busy;
+                            chosen(mode) => { root.set-spatial(mode); }
+                        }
+                        Switch { text: "Nhận biết cuộc hội thoại"; checked: root.conversation; enabled: root.engine-ready && !root.busy;
+                            toggled => { root.toggle-option("conversation", self.checked); }
+                        }
+                }
+                if root.settings : Card {
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        Label { text: "Tên tai nghe"; font-weight: 600; }
+                        LineEdit { text <=> root.new-name; enabled: root.engine-ready; }
+                        Button { text: "Lưu tên"; enabled: root.engine-ready && !root.busy; clicked => { root.rename(root.new-name); } }
+                    }
+                }
+                if root.settings : Card {
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        for option in root.options : Switch {
+                            text: option.label;
+                            checked: option.value;
+                            enabled: !root.busy && (!option.hardware || root.engine-ready);
+                            toggled => { root.toggle-option(option.key, self.checked); }
+                        }
+                    }
+                }
+                if root.settings : Card {
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        Label { text: "Nhấn giữ thân tai nghe"; font-weight: 600; }
+                        Label { text: "Tai trái"; color: #666a73; }
+                        ComboBox { model: ["Chế độ nghe", "Trợ lý", "Phát / tạm dừng"]; current-index: root.left-action; enabled: root.engine-ready; selected(_) => { root.set-stem("left", self.current-index); } }
+                        Label { text: "Tai phải"; color: #666a73; }
+                        ComboBox { model: ["Chế độ nghe", "Trợ lý", "Phát / tạm dừng"]; current-index: root.right-action; enabled: root.engine-ready; selected(_) => { root.set-stem("right", self.current-index); } }
+                        CheckBox { text: "Chống ồn"; checked <=> root.cycle-anc; enabled: root.engine-ready; }
+                        CheckBox { text: "Thích ứng"; checked <=> root.cycle-adaptive; enabled: root.engine-ready; }
+                        CheckBox { text: "Xuyên âm"; checked <=> root.cycle-transparency; enabled: root.engine-ready; }
+                        CheckBox { text: "Tắt"; checked <=> root.cycle-off; enabled: root.engine-ready; }
+                        Button { text: "Lưu chế độ luân chuyển"; enabled: root.engine-ready; clicked => { root.set-cycle(root.cycle-anc, root.cycle-adaptive, root.cycle-transparency, root.cycle-off); } }
+                        Label { text: "Âm lượng hộp sạc"; }
+                        Slider { minimum: 0; maximum: 100; value <=> root.case-volume; enabled: root.engine-ready; changed => { root.case-editing = true; } released => { root.case-editing = false; root.set-case-volume(self.value); } }
+                    }
+                }
+                if root.settings : Card {
+                    VerticalLayout {
+                        padding: 10px; spacing: 6px;
+                        Label { text: "Âm thanh không gian"; font-weight: 600; }
+                        Label { text: "Bật Windows Sonic hoặc Dolby Atmos trong cài đặt âm thanh Windows để dùng hiệu ứng không gian trên PC."; wrap: word-wrap; min-height: 44px; color: #666a73; font-size: 12px; }
+                        ComboBox { model: ["Tắt", "Cố định", "Theo dõi đầu"]; current-index: root.spatial; enabled: root.engine-ready; selected(_) => { root.set-spatial(self.current-index); } }
+                        Button { text: "Gửi kiểm tra độ vừa vặn"; enabled: root.engine-ready; clicked => { root.fit-test(); } }
+                        Button { text: "Ngắt kết nối"; enabled: root.connected && !root.busy; clicked => { root.disconnect(); } }
+                        Button { text: "Ghi thông tin chẩn đoán"; clicked => { root.diagnostics(); } }
+                    }
+                }
+            }
+        }
+        }
+    }
+    }
+}
+
+export component LotusTray inherits SystemTrayIcon {
+    icon: @image-url("../assets/tray.png");
+    tooltip: "LotusAir";
+    callback open();
+    callback takeover();
+    callback mode(int);
+    callback settings();
+    callback preview();
+    callback quit();
+    clicked => { root.open(); }
+    Menu {
+        MenuItem { title: "Mở LotusAir"; activated => { root.open(); } }
+        MenuItem { title: "Chuyển AirPods sang PC"; activated => { root.takeover(); } }
+        MenuSeparator { }
+        MenuItem { title: "Chống ồn"; activated => { root.mode(2); } }
+        MenuItem { title: "Xuyên âm"; activated => { root.mode(3); } }
+        MenuItem { title: "Thích ứng"; activated => { root.mode(4); } }
+        MenuItem { title: "Tắt chống ồn"; activated => { root.mode(1); } }
+        MenuSeparator { }
+        MenuItem { title: "Cài đặt"; activated => { root.settings(); } }
+        MenuItem { title: "Xem popup kết nối"; activated => { root.preview(); } }
+        MenuItem { title: "Thoát"; activated => { root.quit(); } }
+    }
+}

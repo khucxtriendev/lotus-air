@@ -3,12 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "npm --prefix frontend run dev",
-    "build": "npm --prefix frontend run build",
-    "postinstall": "npm --prefix frontend install",
-    "tauri": "tauri"
-  },
-  "devDependencies": {
-    "@tauri-apps/cli": "^2.0.0"
+    "dev": "cargo run -p lotusair-app -- --show",
+    "build": "cargo build --release -p lotusair-app",
+    "check": "cargo check --workspace",
+    "test": "cargo test --workspace"
   }
 }
